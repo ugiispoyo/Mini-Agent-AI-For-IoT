@@ -7,6 +7,16 @@ import audioUDPRoutes from "./routes/audio-udp.js";
 import agentRoutes from "./routes/agent.js";
 
 import { startUDPReceiver } from "./services/udp.service.js";
+import fastifyWebsocket from "@fastify/websocket";
+
+import websocketRoutes from "./routes/websocket.js";
+
+import {
+  startWebSocketHeartbeat,
+  stopWebSocketService,
+} from "./services/websocket.service.js";
+
+import audioStreamRoutes from "./routes/audio-stream.js";
 
 dotenv.config();
 
@@ -26,6 +36,35 @@ app.addContentTypeParser(
   { parseAs: "buffer" },
   (request, body, done) => {
     done(null, body);
+  },
+);
+
+const WS_ENABLED = process.env.WS_ENABLED === "true";
+
+if (WS_ENABLED) {
+  await app.register(fastifyWebsocket, {
+    options: {
+      maxPayload: Number(process.env.WS_MAX_PAYLOAD_BYTES || 4096),
+
+      perMessageDeflate: false,
+    },
+  });
+
+  await app.register(websocketRoutes);
+
+  startWebSocketHeartbeat();
+
+  app.addHook("preClose", async () => {
+    stopWebSocketService();
+  });
+
+  console.log("[WS] WebSocket service enabled");
+}
+
+app.register(
+  audioStreamRoutes,
+  {
+    prefix: "/api/audio/stream",
   },
 );
 
