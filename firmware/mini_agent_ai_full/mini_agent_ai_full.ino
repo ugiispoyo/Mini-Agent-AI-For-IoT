@@ -14,6 +14,8 @@
 #include <math.h>
 
 #include <LittleFS.h>
+#include <stdlib.h>
+#include <memory>
 
 // ==========================================
 // 1. WIFI CONFIGURATION
@@ -26,7 +28,7 @@
 // 2. BACKEND CONFIGURATION
 // ==========================================
 
-#define SERVER_URL "http://192.168.1.10:5005"
+#define SERVER_URL "http://192.168.1.17:5005"
 
 #define AUDIO_API SERVER_URL "/api/audio/udp"
 #define AGENT_API SERVER_URL "/api/agent"
@@ -34,7 +36,7 @@
 #define DEVICE_ID "mini-ai-001"
 #define DEVICE_TOKEN "testdtdsd"
 
-IPAddress serverIP(192, 168, 1, 10);
+IPAddress serverIP(192, 168, 1, 17);
 
 #define UDP_PORT 5006
 #define LOCAL_UDP_PORT 5007
@@ -42,7 +44,7 @@ IPAddress serverIP(192, 168, 1, 10);
 #define HTTP_TIMEOUT_MS 10000
 
 #define AI_TIMEOUT_MS 300000
-#define AI_POLL_INTERVAL_MS 200
+#define AI_POLL_INTERVAL_MS 100
 
 WiFiUDP udp;
 
@@ -98,7 +100,8 @@ bool filesystemReady = false;
 
 #define DOWNLOAD_BUFFER_SIZE 8192
 
-uint8_t downloadBuffer[DOWNLOAD_BUFFER_SIZE];
+#define RAM_AUDIO_MAX_BYTES 32768
+#define RAM_RESERVED_BYTES 12288
 
 // ==========================================
 // 5. VAD CONFIGURATION
@@ -106,12 +109,12 @@ uint8_t downloadBuffer[DOWNLOAD_BUFFER_SIZE];
 
 #define CALIBRATION_MS 5000
 
-#define SILENCE_TIMEOUT_MS 800
+#define SILENCE_TIMEOUT_MS 600
 
 #define MIN_RECORD_MS 1000
 #define MAX_RECORD_MS 15000
 
-#define COOLDOWN_MS 500
+#define COOLDOWN_MS 400
 
 #define VAD_SENSITIVITY 3.0f
 #define STOP_SENSITIVITY 2.5f
@@ -1866,6 +1869,14 @@ int downloadBuffered(
   File& file,
   size_t expectedBytes) {
 
+  std::unique_ptr<uint8_t[]> downloadBuffer(
+    new (std::nothrow) uint8_t[DOWNLOAD_BUFFER_SIZE]);
+
+  if (!downloadBuffer) {
+    Serial.println("[DOWNLOAD] RAM allocation failed");
+    return -5;
+  }
+
   WiFiClient* stream =
     http.getStreamPtr();
 
@@ -1905,7 +1916,7 @@ int downloadBuffered(
 
       int received = stream->read(
 
-        downloadBuffer + bufferedBytes,
+        downloadBuffer.get() + bufferedBytes,
 
         amount);
 
@@ -1931,9 +1942,7 @@ int downloadBuffered(
         millis();
 
       size_t written = file.write(
-
-        downloadBuffer,
-
+        downloadBuffer.get(),
         bufferedBytes);
 
       flashWriteTime +=
@@ -2404,6 +2413,89 @@ bool playLocalAudio() {
   return completed;
 }
 
+bool playRAMAudio(
+  const uint8_t* audio,
+  size_t audioBytes) {
+
+  if (
+    !audio || audioBytes == 0 || audioBytes % 2 != 0) {
+    return false;
+  }
+
+  stopAudio();
+
+  setState(SPEAKING);
+
+  if (!startSpeaker()) {
+    return false;
+  }
+
+  Serial.println("[SPEAKER] RAM playback");
+
+  unsigned long started = millis();
+
+  bool success = true;
+
+  size_t playedBytes = 0;
+
+  for (size_t i = 0; i < audioBytes; i += 2) {
+
+    uint16_t raw =
+      (uint16_t)audio[i] | ((uint16_t)audio[i + 1] << 8);
+
+    int16_t sample = (int16_t)raw;
+
+    if (!writeSpeakerSample(sample)) {
+
+      success = false;
+      break;
+    }
+
+    playedBytes += 2;
+
+    if (i % 256 == 0) {
+      yield();
+    }
+  }
+
+  if (success) {
+
+    for (
+      uint32_t i = 0;
+      i < SAMPLE_RATE / 5;
+      i++) {
+
+      if (!writeSpeakerSample(0)) {
+        success = false;
+        break;
+      }
+    }
+
+    delay(100);
+  }
+
+  stopAudio();
+
+  Serial.println();
+  Serial.println("===== RAM PLAYBACK =====");
+
+  Serial.print("Expected bytes: ");
+  Serial.println(audioBytes);
+
+  Serial.print("Played bytes: ");
+  Serial.println(playedBytes);
+
+  Serial.print("Duration: ");
+  Serial.println(millis() - started);
+
+  Serial.print("Free heap: ");
+  Serial.println(ESP.getFreeHeap());
+
+  Serial.println("========================");
+
+  return success && playedBytes == audioBytes;
+}
+
 // ==========================================
 // 40. SMOOTH AUDIO PLAYBACK V6.1
 // ==========================================
@@ -2415,20 +2507,209 @@ bool playAudioStream(
 
   setState(GENERATING_AUDIO);
 
+  WiFiClient client;
+  HTTPClient http;
+
+  String fullURL =
+    String(SERVER_URL) + audioURL;
+
+  if (!beginRequest(http, client, fullURL)) {
+    return false;
+  }
+
+  const char* headerKeys[] = {
+    "X-Sample-Rate",
+    "X-Channels",
+    "X-Bits-Per-Sample"
+  };
+
+  http.collectHeaders(headerKeys, 3);
+
+  int status = http.GET();
+
+  if (status != 200) {
+
+    Serial.print("[AUDIO] HTTP: ");
+    Serial.println(status);
+
+    http.end();
+    return false;
+  }
+
+  int contentLength = http.getSize();
+
+  if (
+    contentLength <= 0 || contentLength > MAX_AUDIO_BYTES || contentLength % 2 != 0) {
+    http.end();
+    return false;
+  }
+
+  if (
+    http.header("X-Sample-Rate").toInt()
+      != SAMPLE_RATE
+    ||
+
+    http.header("X-Channels").toInt()
+      != 1
+    ||
+
+    http.header("X-Bits-Per-Sample").toInt()
+      != SPEAKER_BITS) {
+    http.end();
+    return false;
+  }
+
+  size_t audioBytes = (size_t)contentLength;
+
+  uint32_t freeHeap =
+    ESP.getFreeHeap();
+
+  uint32_t maxBlock =
+    ESP.getMaxFreeBlockSize();
+
+  Serial.println();
+  Serial.println("===== AUDIO STRATEGY =====");
+
+  Serial.print("Audio bytes: ");
+  Serial.println(audioBytes);
+
+  Serial.print("Free heap: ");
+  Serial.println(freeHeap);
+
+  Serial.print("Max free block: ");
+  Serial.println(maxBlock);
+
+  bool useRAM =
+
+    audioBytes <= RAM_AUDIO_MAX_BYTES &&
+
+    freeHeap >= audioBytes + RAM_RESERVED_BYTES &&
+
+    maxBlock >= audioBytes;
+
+  // ========================================
+  // RAM PLAYBACK
+  // ========================================
+
+  if (useRAM) {
+
+    uint8_t* ramAudio =
+      (uint8_t*)malloc(audioBytes);
+
+    if (ramAudio) {
+
+      Serial.println("[AUDIO] Strategy: RAM");
+
+      unsigned long started = millis();
+
+      WiFiClient* stream =
+        http.getStreamPtr();
+
+      size_t received = 0;
+
+      unsigned long lastDataAt = millis();
+
+      bool downloadSuccess = stream != nullptr;
+
+      while (
+        downloadSuccess && received < audioBytes) {
+
+        int available =
+          stream->available();
+
+        if (available > 0) {
+
+          size_t amount = min(
+
+            audioBytes - received,
+
+            (size_t)available);
+
+          int count = stream->read(
+
+            ramAudio + received,
+
+            amount);
+
+          if (count > 0) {
+
+            received += count;
+            lastDataAt = millis();
+          }
+        }
+
+        if (
+          received < audioBytes && !stream->connected() && stream->available() == 0) {
+
+          downloadSuccess = false;
+          break;
+        }
+
+        if (
+          millis() - lastDataAt > PLAYBACK_TIMEOUT_MS) {
+
+          downloadSuccess = false;
+          break;
+        }
+
+        yield();
+      }
+
+      http.end();
+
+      client.stop();
+
+      Serial.print("[RAM] Download time: ");
+      Serial.println(millis() - started);
+
+      if (
+        downloadSuccess && received == audioBytes && ESP.getFreeHeap() >= RAM_RESERVED_BYTES) {
+
+        bool played =
+          playRAMAudio(
+            ramAudio,
+            audioBytes);
+
+        free(ramAudio);
+
+        return played;
+      }
+
+      free(ramAudio);
+
+      Serial.println(
+        "[AUDIO] RAM download failed");
+
+    } else {
+
+      Serial.println(
+        "[AUDIO] RAM allocation failed");
+    }
+  }
+
+  // ========================================
+  // LITTLEFS FALLBACK
+  // ========================================
+
+  http.end();
+
+  client.stop();
+
+  Serial.println(
+    "[AUDIO] Strategy: LittleFS");
+
   if (!downloadAudio(audioURL)) {
 
     Serial.println(
-      "[SPEAKER] Download failed");
+      "[AUDIO] Download failed");
 
     return false;
   }
 
-  bool played = playLocalAudio();
+  bool played =
+    playLocalAudio();
 
-  // Delete temporary audio after playback.
-
-  LittleFS.remove(
-    AUDIO_FILE_PATH);
+  LittleFS.remove(AUDIO_FILE_PATH);
 
   return played;
 }

@@ -17,7 +17,106 @@ const SESSION_TTL = 120000;
 
 const sessions = new Map();
 
+const UDP_FINALIZE_TIMEOUT_MS = Number(
+  process.env.UDP_FINALIZE_TIMEOUT_MS || 300,
+);
+
+const UDP_FINALIZE_CHECK_INTERVAL_MS = Number(
+  process.env.UDP_FINALIZE_CHECK_INTERVAL_MS || 5,
+);
+
+const UDP_FINALIZE_DEBUG = process.env.UDP_FINALIZE_DEBUG === "true";
+
 let socket;
+
+function hasAllExpectedPackets(packets, expectedPackets) {
+  if (packets.size < expectedPackets) {
+    return false;
+  }
+
+  for (let sequence = 0; sequence < expectedPackets; sequence++) {
+    if (!packets.has(sequence)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+async function waitForUDPPackets({ session, expectedPackets }) {
+  const startedAt = performance.now();
+
+  const initialPackets = session.packets.size;
+
+  let checks = 0;
+
+  let completed = false;
+
+  while (true) {
+    checks++;
+
+    completed = hasAllExpectedPackets(session.packets, expectedPackets);
+
+    if (completed) {
+      break;
+    }
+
+    const elapsed = performance.now() - startedAt;
+
+    if (elapsed >= UDP_FINALIZE_TIMEOUT_MS) {
+      break;
+    }
+
+    const remaining = UDP_FINALIZE_TIMEOUT_MS - elapsed;
+
+    await new Promise((resolve) => {
+      setTimeout(resolve, Math.min(UDP_FINALIZE_CHECK_INTERVAL_MS, remaining));
+    });
+  }
+
+  let receivedPackets = 0;
+
+  for (let sequence = 0; sequence < expectedPackets; sequence++) {
+    if (session.packets.has(sequence)) {
+      receivedPackets++;
+    }
+  }
+
+  const waitingTimeMs = Number((performance.now() - startedAt).toFixed(2));
+
+  const result = {
+    completed,
+    expectedPackets,
+    initialPackets,
+    receivedPackets,
+    missingPackets: expectedPackets - receivedPackets,
+    waitingTimeMs,
+    checks,
+    strategy: completed ? "packets_complete" : "timeout",
+  };
+
+  if (UDP_FINALIZE_DEBUG) {
+    console.log("\n===== UDP FINALIZE PERFORMANCE =====");
+
+    console.log("[UDP] Expected packets:", result.expectedPackets);
+
+    console.log("[UDP] Initial packets:", result.initialPackets);
+
+    console.log("[UDP] Received packets:", result.receivedPackets);
+
+    console.log("[UDP] Missing packets:", result.missingPackets);
+
+    console.log("[UDP] Waiting time:", `${result.waitingTimeMs} ms`);
+
+    console.log("[UDP] Checks:", result.checks);
+
+    console.log("[UDP] Strategy:", result.strategy);
+
+    console.log("====================================");
+  }
+
+  return result;
+}
 
 // ==========================================
 // ERROR HELPER
@@ -253,6 +352,12 @@ export async function finishUDPSession({
   totalFrames,
   durationMs,
 }) {
+  const finalizeStartedAt = performance.now();
+
+  // ==========================================
+  // 1. SESSION VALIDATION
+  // ==========================================
+
   const session = sessions.get(sessionId);
 
   if (!session) {
@@ -266,6 +371,10 @@ export async function finishUDPSession({
   if (session.finishing) {
     throw createError("Already finishing", 409);
   }
+
+  // ==========================================
+  // 2. RECORDING METADATA VALIDATION
+  // ==========================================
 
   if (
     !Number.isInteger(totalPackets) ||
@@ -284,14 +393,30 @@ export async function finishUDPSession({
   session.finishing = true;
 
   try {
-    // Allow late UDP packets to arrive.
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // ==========================================
+    // 3. DYNAMIC UDP WAITING
+    // ==========================================
+
+    // Do not wait if all packets have arrived.
+    // Otherwise wait until complete or timeout.
+
+    const finalizePerformance = await waitForUDPPackets({
+      session,
+      expectedPackets: totalPackets,
+    });
+
+    // ==========================================
+    // 4. RECONSTRUCT AUDIO
+    // ==========================================
+
+    const reconstructStartedAt = performance.now();
 
     const channelA = new Int16Array(totalFrames);
 
     const channelB = new Int16Array(totalFrames);
 
     let missingPackets = 0;
+
     let missingFrames = 0;
 
     for (let sequence = 0; sequence < totalPackets; sequence++) {
@@ -301,16 +426,17 @@ export async function finishUDPSession({
 
       const expectedFrames = Math.min(FRAMES_PER_PACKET, totalFrames - offset);
 
+      // Fill missing packets with silence.
+
       if (!packet) {
         missingPackets++;
 
         missingFrames += expectedFrames;
 
-        // Int16Array already contains zeroes.
         continue;
       }
 
-      const frames = Math.min(packet.length / 4, expectedFrames);
+      const frames = Math.min(Math.floor(packet.length / 4), expectedFrames);
 
       for (let i = 0; i < frames; i++) {
         channelA[offset + i] = packet.readInt16LE(i * 4);
@@ -325,42 +451,121 @@ export async function finishUDPSession({
       throw createError("No UDP audio received");
     }
 
+    const reconstructTimeMs = Number(
+      (performance.now() - reconstructStartedAt).toFixed(2),
+    );
+
+    // ==========================================
+    // 5. ANALYZE AUDIO CHANNELS
+    // ==========================================
+
+    const analyzeStartedAt = performance.now();
+
     const statsA = analyze(channelA);
 
     const statsB = analyze(channelB);
 
-    // Select an initial candidate.
-    // Both channels remain available for validation.
     const selectedChannel = statsA.nonZero > statsB.nonZero ? "A" : "B";
 
     const selected = selectedChannel === "A" ? channelA : channelB;
+
+    const analyzeTimeMs = Number(
+      (performance.now() - analyzeStartedAt).toFixed(2),
+    );
+
+    // ==========================================
+    // 6. CREATE RECORDING DIRECTORY
+    // ==========================================
 
     const id = randomUUID();
 
     const directory = path.resolve("recordings", id);
 
+    const directoryStartedAt = performance.now();
+
     await fs.mkdir(directory, {
       recursive: true,
     });
 
+    const directoryTimeMs = Number(
+      (performance.now() - directoryStartedAt).toFixed(2),
+    );
+
+    // ==========================================
+    // 7. NORMALIZE AND GENERATE WAV
+    // ==========================================
+
+    const wavStartedAt = performance.now();
+
+    const recordingWav = createWav(normalize(selected));
+
+    const channelAWav = createWav(normalize(channelA));
+
+    const channelBWav = createWav(normalize(channelB));
+
+    const wavGenerationTimeMs = Number(
+      (performance.now() - wavStartedAt).toFixed(2),
+    );
+
+    // ==========================================
+    // 8. SAVE WAV FILES
+    // ==========================================
+
+    const fileWriteStartedAt = performance.now();
+
     await Promise.all([
-      fs.writeFile(
-        path.join(directory, "recording.wav"),
-        createWav(normalize(selected)),
-      ),
+      fs.writeFile(path.join(directory, "recording.wav"), recordingWav),
 
-      fs.writeFile(
-        path.join(directory, "channel-a.wav"),
-        createWav(normalize(channelA)),
-      ),
+      fs.writeFile(path.join(directory, "channel-a.wav"), channelAWav),
 
-      fs.writeFile(
-        path.join(directory, "channel-b.wav"),
-        createWav(normalize(channelB)),
-      ),
+      fs.writeFile(path.join(directory, "channel-b.wav"), channelBWav),
     ]);
 
+    const fileWriteTimeMs = Number(
+      (performance.now() - fileWriteStartedAt).toFixed(2),
+    );
+
+    // ==========================================
+    // 9. CALCULATE AUDIO STATISTICS
+    // ==========================================
+
     const captureRate = totalFrames / (durationMs / 1000);
+
+    const audioDurationMs = (totalFrames / SAMPLE_RATE) * 1000;
+
+    const receivedPackets = totalPackets - missingPackets;
+
+    const packetLossPercent = (missingPackets / totalPackets) * 100;
+
+    const frameLossPercent = (missingFrames / totalFrames) * 100;
+
+    // ==========================================
+    // 10. PERFORMANCE METADATA
+    // ==========================================
+
+    const totalFinalizeMs = Number(
+      (performance.now() - finalizeStartedAt).toFixed(2),
+    );
+
+    const performanceMetrics = {
+      udpFinalize: finalizePerformance,
+
+      reconstructTimeMs,
+
+      analyzeTimeMs,
+
+      directoryTimeMs,
+
+      wavGenerationTimeMs,
+
+      fileWriteTimeMs,
+
+      totalFinalizeMs,
+    };
+
+    // ==========================================
+    // 11. RECORDING METADATA
+    // ==========================================
 
     const metadata = {
       id,
@@ -375,7 +580,7 @@ export async function finishUDPSession({
 
       durationMs,
 
-      audioDurationMs: (totalFrames / SAMPLE_RATE) * 1000,
+      audioDurationMs,
 
       captureRate,
 
@@ -387,11 +592,11 @@ export async function finishUDPSession({
 
       missingFrames,
 
-      receivedPackets: totalPackets - missingPackets,
+      receivedPackets,
 
-      packetLossPercent: (missingPackets / totalPackets) * 100,
+      packetLossPercent,
 
-      frameLossPercent: (missingFrames / totalFrames) * 100,
+      frameLossPercent,
 
       receivedBytes: session.receivedBytes,
 
@@ -401,18 +606,83 @@ export async function finishUDPSession({
 
       channelB: statsB,
 
+      performance: performanceMetrics,
+
       createdAt: new Date().toISOString(),
     };
+
+    // ==========================================
+    // 12. SAVE METADATA
+    // ==========================================
+
+    const metadataStartedAt = performance.now();
 
     await fs.writeFile(
       path.join(directory, "metadata.json"),
       JSON.stringify(metadata, null, 2),
     );
 
+    const metadataWriteTimeMs = Number(
+      (performance.now() - metadataStartedAt).toFixed(2),
+    );
+
+    const actualFinalizeTimeMs = Number(
+      (performance.now() - finalizeStartedAt).toFixed(2),
+    );
+
+    // ==========================================
+    // 13. PERFORMANCE LOGGING
+    // ==========================================
+
+    if (UDP_FINALIZE_DEBUG) {
+      console.log("\n========== UDP RECORDING PERFORMANCE ==========");
+
+      console.log("[UDP] Recording ID:", id);
+
+      console.log("[UDP] Device ID:", deviceId);
+
+      console.log("[UDP] Expected packets:", totalPackets);
+
+      console.log("[UDP] Received packets:", receivedPackets);
+
+      console.log("[UDP] Missing packets:", missingPackets);
+
+      console.log("[UDP] Packet loss:", `${packetLossPercent.toFixed(2)}%`);
+
+      console.log(
+        "[UDP] Waiting time:",
+        `${finalizePerformance.waitingTimeMs} ms`,
+      );
+
+      console.log("[UDP] Reconstruct time:", `${reconstructTimeMs} ms`);
+
+      console.log("[UDP] Analyze time:", `${analyzeTimeMs} ms`);
+
+      console.log("[UDP] Directory time:", `${directoryTimeMs} ms`);
+
+      console.log("[UDP] WAV generation:", `${wavGenerationTimeMs} ms`);
+
+      console.log("[UDP] File write:", `${fileWriteTimeMs} ms`);
+
+      console.log("[UDP] Metadata write:", `${metadataWriteTimeMs} ms`);
+
+      console.log("[UDP] Total finalize:", `${actualFinalizeTimeMs} ms`);
+
+      console.log("[UDP] Strategy:", finalizePerformance.strategy);
+
+      console.log("===============================================\n");
+    }
+
+    // ==========================================
+    // 14. RECORDING COMPLETED
+    // ==========================================
+
     console.log("[UDP] Recording completed:", metadata);
 
     return metadata;
   } finally {
+    // Always clean up the session.
+
     sessions.delete(sessionId);
   }
 }

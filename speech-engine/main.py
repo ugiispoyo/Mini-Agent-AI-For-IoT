@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field
 
 from fastapi.responses import Response
 
+from services.tts import initialize_tts
+
 from services.tts import (
     generate_speech,
     get_tts_status,
@@ -35,6 +37,32 @@ from services.vad import (
 from services.whisper import (
     transcribe_audio,
 )
+
+from fastapi import HTTPException
+
+from fastapi.responses import StreamingResponse
+
+from pydantic import BaseModel, Field
+
+from services.tts import (
+    generate_pcm_stream,
+    clean_text,
+    TTS_ENABLED,
+    TTS_STREAMING_ENABLED,
+    TTS_SAMPLE_RATE,
+    TTS_CHANNELS,
+    TTS_BITS_PER_SAMPLE,
+    TTS_CHUNK_BYTES,
+    TTS_MAX_TEXT_LENGTH,
+)
+
+class TTSStreamRequest(BaseModel):
+
+    text: str = Field(
+        min_length=1,
+        max_length=TTS_MAX_TEXT_LENGTH,
+    )
+    
 class TTSRequest(BaseModel):
 
     text: str = Field(
@@ -61,6 +89,11 @@ app = FastAPI(
     title="Mini AI Agent Speech Engine",
     version="1.0.0",
 )
+
+@app.on_event("startup")
+def startup_tts():
+    
+    initialize_tts()
 
 
 # ==========================================
@@ -258,10 +291,79 @@ def tts_health():
         "success": True,
         **get_tts_status(),
     }
+    
+# ==========================================
+# TTS STREAMING ENDPOINT V7.3
+# ==========================================
+@app.post("/api/tts/stream")
+def stream_tts(
+    request: TTSStreamRequest,
+):
+
+    if not TTS_ENABLED:
+
+        raise HTTPException(
+            status_code=503,
+            detail="TTS is disabled",
+        )
+
+    if not TTS_STREAMING_ENABLED:
+
+        raise HTTPException(
+            status_code=503,
+            detail="TTS streaming is disabled",
+        )
+
+    try:
+
+        text = clean_text(
+            request.text
+        )
+
+    except ValueError as error:
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(error),
+        )
+
+    headers = {
+
+        "X-Audio-Format": "pcm_s16le",
+
+        "X-Sample-Rate": str(
+            TTS_SAMPLE_RATE
+        ),
+
+        "X-Channels": str(
+            TTS_CHANNELS
+        ),
+
+        "X-Bits-Per-Sample": str(
+            TTS_BITS_PER_SAMPLE
+        ),
+
+        "X-Chunk-Bytes": str(
+            TTS_CHUNK_BYTES
+        ),
+
+        "Cache-Control": "no-cache, no-store",
+
+        "X-Accel-Buffering": "no",
+    }
+
+    return StreamingResponse(
+
+        generate_pcm_stream(text),
+
+        media_type="application/octet-stream",
+
+        headers=headers,
+    )
 
 @app.post("/api/tts/generate")
 def generate_tts(request: TTSRequest):
-
+    
     try:
 
         result = generate_speech(

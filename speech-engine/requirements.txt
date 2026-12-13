@@ -9,3 +9,4 @@ onnxruntime
 silero-vad
 mlx-whisper
 piper-tts==1.9.1
+scipy
