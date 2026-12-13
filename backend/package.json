@@ -13,8 +13,10 @@
   "license": "ISC",
   "type": "module",
   "dependencies": {
+    "@fastify/websocket": "^11.3.8",
     "dotenv": "^18.0.10",
     "fastify": "^5.12.8",
-    "openai": "^7.72.0"
+    "openai": "^7.72.0",
+    "ws": "^8.23.2"
   }
 }

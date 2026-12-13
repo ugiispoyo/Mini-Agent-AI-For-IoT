@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <memory>
 
+#include <WebSocketsClient.h>
+
 // ==========================================
 // 1. WIFI CONFIGURATION
 // ==========================================
@@ -47,6 +49,32 @@ IPAddress serverIP(192, 168, 1, 17);
 #define AI_POLL_INTERVAL_MS 100
 
 WiFiUDP udp;
+
+// ==========================================
+// WEBSOCKET CONFIGURATION V7.6
+// ==========================================
+
+#define WS_HOST "192.168.1.17"
+
+#define WS_PORT 5005
+
+#define WS_PATH "/ws/device"
+
+#define WS_RECONNECT_INTERVAL_MS 2000
+
+#define WS_PING_INTERVAL_MS 10000
+
+#define WS_PING_TIMEOUT_MS 5000
+
+#define WS_HEARTBEAT_INTERVAL_MS 10000
+
+#define WS_HEARTBEAT_TIMEOUT_MS 3000
+
+#define WS_HEARTBEAT_RETRIES 2
+
+#define WS_FIRMWARE_VERSION "7.6.1"
+
+#define WS_DEBUG true
 
 // ==========================================
 // 3. OLED CONFIGURATION
@@ -152,6 +180,44 @@ uint32_t totalFrames = 0;
 uint32_t failedPackets = 0;
 
 String currentRecordingId = "";
+
+// ==========================================
+// WEBSOCKET GLOBAL VARIABLES
+// ==========================================
+
+WebSocketsClient webSocket;
+
+bool wsConnected = false;
+
+bool wsAuthenticated = false;
+
+bool wsInitialized = false;
+
+bool wsPingPending = false;
+
+char wsHeaders[256];
+
+unsigned long wsLastPingAt = 0;
+
+unsigned long wsPingStartedAt = 0;
+
+unsigned long wsConnectedAt = 0;
+
+unsigned long wsLastLatency = 0;
+
+unsigned long wsMinimumLatency = 0;
+
+unsigned long wsMaximumLatency = 0;
+
+unsigned long wsTotalLatency = 0;
+
+uint32_t wsTotalPongs = 0;
+
+uint32_t wsPingTimeouts = 0;
+
+uint32_t wsConnectionCount = 0;
+
+uint32_t wsDisconnectCount = 0;
 
 // ==========================================
 // 7. PRE-ROLL BUFFER
@@ -261,6 +327,12 @@ unsigned long nextBlink = 0;
 unsigned long blinkStarted = 0;
 
 int eyeOffset = 0;
+
+// ==========================================
+// WEBSOCKET FUNCTION DECLARATIONS
+// ==========================================
+
+void processWebSocket(bool allowReconnect = true);
 
 // ==========================================
 // 12. OLED TEXT
@@ -1620,6 +1692,8 @@ bool waitForAIResponse(
 
   while (
     millis() - started < AI_TIMEOUT_MS) {
+
+    processWebSocket();
 
     if (
       WiFi.status() != WL_CONNECTED) {
@@ -2999,11 +3073,693 @@ bool initFilesystem() {
 }
 
 // ==========================================
+// WEBSOCKET CLIENT V7.6
+// ==========================================
+
+// ==========================================
+// 1. CHECK CONNECTION
+// ==========================================
+
+bool isWebSocketReady() {
+  return wsInitialized && wsConnected && wsAuthenticated;
+}
+
+// ==========================================
+// 2. SEND JSON MESSAGE
+// ==========================================
+
+bool sendWebSocketJSON(JsonDocument& doc) {
+
+  if (!wsConnected) {
+    return false;
+  }
+
+  char buffer[384];
+
+  size_t required = measureJson(doc);
+
+  if (required >= sizeof(buffer)) {
+
+    Serial.println(
+      "[WS] JSON payload too large");
+
+    return false;
+  }
+
+  size_t length = serializeJson(
+    doc,
+    buffer,
+    sizeof(buffer));
+
+  return webSocket.sendTXT(
+    buffer,
+    length);
+}
+
+// ==========================================
+// 3. SEND DEVICE INFORMATION
+// ==========================================
+
+void sendWebSocketDeviceInfo() {
+
+  if (!isWebSocketReady()) {
+    return;
+  }
+
+  JsonDocument doc;
+
+  doc["type"] = "device.info";
+
+  doc["firmwareVersion"] =
+    WS_FIRMWARE_VERSION;
+
+  doc["freeHeap"] =
+    ESP.getFreeHeap();
+
+  doc["maxFreeBlock"] =
+    ESP.getMaxFreeBlockSize();
+
+  doc["chipId"] =
+    ESP.getChipId();
+
+  doc["cpuFrequency"] =
+    ESP.getCpuFreqMHz();
+
+  doc["wifiRSSI"] =
+    WiFi.RSSI();
+
+  sendWebSocketJSON(doc);
+}
+
+// ==========================================
+// 4. PRINT PERFORMANCE REPORT
+// ==========================================
+
+void printWebSocketPerformance() {
+
+  if (wsTotalPongs == 0) {
+    return;
+  }
+
+  float averageLatency =
+    (float)wsTotalLatency / wsTotalPongs;
+
+  Serial.println();
+
+  Serial.println(
+    "===== WEBSOCKET PERFORMANCE =====");
+
+  Serial.print("[WS] Last latency: ");
+  Serial.print(wsLastLatency);
+  Serial.println(" ms");
+
+  Serial.print("[WS] Minimum latency: ");
+  Serial.print(wsMinimumLatency);
+  Serial.println(" ms");
+
+  Serial.print("[WS] Maximum latency: ");
+  Serial.print(wsMaximumLatency);
+  Serial.println(" ms");
+
+  Serial.print("[WS] Average latency: ");
+  Serial.print(averageLatency, 2);
+  Serial.println(" ms");
+
+  Serial.print("[WS] Total pongs: ");
+  Serial.println(wsTotalPongs);
+
+  Serial.print("[WS] Ping timeouts: ");
+  Serial.println(wsPingTimeouts);
+
+  Serial.print("[WS] Connections: ");
+  Serial.println(wsConnectionCount);
+
+  Serial.print("[WS] Disconnections: ");
+  Serial.println(wsDisconnectCount);
+
+  Serial.print("[WS] WiFi RSSI: ");
+  Serial.print(WiFi.RSSI());
+  Serial.println(" dBm");
+
+  Serial.print("[WS] Free heap: ");
+  Serial.println(ESP.getFreeHeap());
+
+  Serial.print("[WS] Max free block: ");
+  Serial.println(
+    ESP.getMaxFreeBlockSize());
+
+  Serial.println(
+    "=================================");
+}
+
+// ==========================================
+// 5. SEND APPLICATION PING
+// ==========================================
+
+void sendWebSocketPing() {
+
+  if (!isWebSocketReady()) {
+    return;
+  }
+
+  if (wsPingPending) {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  JsonDocument doc;
+
+  doc["type"] = "ping";
+
+  doc["timestamp"] = now;
+
+  wsPingStartedAt = now;
+
+  wsLastPingAt = now;
+
+  wsPingPending = true;
+
+  bool sent = sendWebSocketJSON(doc);
+
+  if (!sent) {
+
+    wsPingPending = false;
+
+    Serial.println(
+      "[WS] Failed to send ping");
+  }
+}
+
+// ==========================================
+// 6. HANDLE PONG
+// ==========================================
+
+void handleWebSocketPong(
+  JsonDocument& doc) {
+
+  if (!wsPingPending) {
+    return;
+  }
+
+  unsigned long clientTimestamp =
+    doc["clientTimestamp"] | 0UL;
+
+  if (
+    clientTimestamp != wsPingStartedAt) {
+    return;
+  }
+
+  unsigned long latency =
+    millis() - wsPingStartedAt;
+
+  wsPingPending = false;
+
+  wsLastLatency = latency;
+
+  wsTotalLatency += latency;
+
+  wsTotalPongs++;
+
+  if (
+    wsTotalPongs == 1 || latency < wsMinimumLatency) {
+
+    wsMinimumLatency = latency;
+  }
+
+  if (latency > wsMaximumLatency) {
+
+    wsMaximumLatency = latency;
+  }
+
+  if (WS_DEBUG) {
+
+    Serial.print("[WS] Pong latency: ");
+
+    Serial.print(latency);
+
+    Serial.println(" ms");
+  }
+
+  // Print complete statistics
+  // after every 10 successful pings.
+
+  if (wsTotalPongs % 10 == 0) {
+
+    printWebSocketPerformance();
+  }
+}
+
+// ==========================================
+// 7. HANDLE JSON EVENTS
+// ==========================================
+
+void handleWebSocketMessage(
+  uint8_t* payload,
+  size_t length) {
+
+  JsonDocument doc;
+
+  DeserializationError error =
+    deserializeJson(
+      doc,
+      payload,
+      length);
+
+  if (error) {
+
+    Serial.print(
+      "[WS] Invalid JSON: ");
+
+    Serial.println(
+      error.c_str());
+
+    return;
+  }
+
+  const char* type =
+    doc["type"] | "";
+
+  // ========================================
+  // CONNECTION ACK
+  // ========================================
+
+  if (
+    strcmp(
+      type,
+      "device.connected")
+    == 0) {
+
+    wsAuthenticated = true;
+
+    wsConnectedAt = millis();
+
+    Serial.println();
+
+    Serial.println(
+      "[WS] Server authentication successful");
+
+    Serial.print("[WS] Device ID: ");
+
+    Serial.println(
+      doc["deviceId"] | "");
+
+    Serial.print("[WS] Protocol: ");
+
+    Serial.println(
+      doc["protocolVersion"] | "");
+
+    Serial.print("[WS] Sample rate: ");
+
+    Serial.println(
+      doc["audio"]["sampleRate"] | 0);
+
+    Serial.print("[WS] Free heap: ");
+
+    Serial.println(
+      ESP.getFreeHeap());
+
+    sendWebSocketDeviceInfo();
+
+    sendWebSocketPing();
+
+    return;
+  }
+
+  // ========================================
+  // APPLICATION PONG
+  // ========================================
+
+  if (
+    strcmp(type, "pong") == 0) {
+
+    handleWebSocketPong(doc);
+
+    return;
+  }
+
+  // ========================================
+  // AGENT STATUS
+  // Reserved for V7.7+
+  // ========================================
+
+  if (
+    strcmp(type, "agent.status") == 0) {
+
+    const char* status =
+      doc["status"] | "";
+
+    Serial.print("[WS] Agent status: ");
+
+    Serial.println(status);
+
+    return;
+  }
+
+  // ========================================
+  // AUDIO START
+  // Reserved for V7.7
+  // ========================================
+
+  if (
+    strcmp(type, "audio.start") == 0) {
+
+    Serial.println(
+      "[WS] Audio start received");
+
+    Serial.println(
+      "[WS] Playback is not enabled in V7.6");
+
+    return;
+  }
+
+  // ========================================
+  // AUDIO END
+  // ========================================
+
+  if (
+    strcmp(type, "audio.end") == 0) {
+
+    Serial.println(
+      "[WS] Audio end received");
+
+    return;
+  }
+
+  // ========================================
+  // AUDIO ERROR
+  // ========================================
+
+  if (
+    strcmp(type, "audio.error") == 0) {
+
+    Serial.print("[WS] Audio error: ");
+
+    Serial.println(
+      doc["message"] | "");
+
+    return;
+  }
+
+  // ========================================
+  // OTHER EVENTS
+  // ========================================
+
+  if (WS_DEBUG) {
+
+    Serial.print("[WS] Event: ");
+
+    Serial.println(type);
+  }
+}
+
+// ==========================================
+// 8. HANDLE WEBSOCKET EVENTS
+// ==========================================
+
+void onWebSocketEvent(
+  WStype_t type,
+  uint8_t* payload,
+  size_t length) {
+
+  switch (type) {
+
+      // ======================================
+      // CONNECTED
+      // ======================================
+
+    case WStype_CONNECTED:
+
+      wsConnected = true;
+
+      wsAuthenticated = false;
+
+      wsPingPending = false;
+
+      wsConnectionCount++;
+
+      wsConnectedAt = millis();
+
+      Serial.println();
+
+      Serial.println(
+        "[WS] WebSocket connected");
+
+      Serial.println(
+        "[WS] Waiting for server ACK...");
+
+      break;
+
+
+      // ======================================
+      // DISCONNECTED
+      // ======================================
+
+    case WStype_DISCONNECTED:
+
+      if (wsConnected) {
+        wsDisconnectCount++;
+
+        Serial.println(
+          "[WS] Active connection disconnected");
+
+      } else {
+
+        Serial.println(
+          "[WS] Connection attempt failed");
+      }
+
+      wsConnected = false;
+      wsAuthenticated = false;
+      wsPingPending = false;
+
+      Serial.print("[WS] WiFi status: ");
+      Serial.println(WiFi.status());
+
+      Serial.print("[WS] WiFi RSSI: ");
+      Serial.println(WiFi.RSSI());
+
+      Serial.print("[WS] Free heap: ");
+      Serial.println(ESP.getFreeHeap());
+
+      break;
+
+      // ======================================
+      // TEXT MESSAGE
+      // ======================================
+
+    case WStype_TEXT:
+
+      handleWebSocketMessage(
+        payload,
+        length);
+
+      break;
+
+
+      // ======================================
+      // BINARY MESSAGE
+      // ======================================
+
+    case WStype_BIN:
+
+      // Audio playback will be implemented
+      // in V7.7.
+
+      Serial.print(
+        "[WS] Binary received: ");
+
+      Serial.print(length);
+
+      Serial.println(" bytes");
+
+      break;
+
+
+      // ======================================
+      // PROTOCOL PING
+      // ======================================
+
+    case WStype_PING:
+
+      // Library automatically handles pong.
+
+      break;
+
+
+      // ======================================
+      // PROTOCOL PONG
+      // ======================================
+
+    case WStype_PONG:
+
+      break;
+
+
+      // ======================================
+      // ERROR
+      // ======================================
+
+    case WStype_ERROR:
+
+      Serial.println(
+        "[WS] Connection error");
+
+      break;
+
+
+    default:
+
+      break;
+  }
+}
+
+// ==========================================
+// 9. INITIALIZE WEBSOCKET
+// ==========================================
+
+void initWebSocket() {
+
+  if (wsInitialized) {
+    return;
+  }
+
+  Serial.println();
+  Serial.println(
+    "===== WEBSOCKET INIT V7.6.1 =====");
+
+  Serial.print("[WS] Host: ");
+  Serial.println(WS_HOST);
+
+  Serial.print("[WS] Port: ");
+  Serial.println(WS_PORT);
+
+  Serial.print("[WS] Path: ");
+  Serial.println(WS_PATH);
+
+  // Persistent authentication headers.
+  // Do not append an extra newline
+  // after the final header.
+
+  int headerLength = snprintf(
+    wsHeaders,
+    sizeof(wsHeaders),
+    "x-device-id: %s\r\n"
+    "x-device-token: %s",
+    DEVICE_ID,
+    DEVICE_TOKEN);
+
+  if (
+    headerLength < 0 || headerLength >= (int)sizeof(wsHeaders)) {
+    Serial.println(
+      "[WS] Invalid authentication headers");
+
+    return;
+  }
+
+  // Initialize connection.
+
+  webSocket.begin(
+    WS_HOST,
+    WS_PORT,
+    WS_PATH,
+    "arduino");
+
+  // Set authentication after begin().
+
+  webSocket.setExtraHeaders(
+    wsHeaders);
+
+  webSocket.onEvent(
+    onWebSocketEvent);
+
+  webSocket.setReconnectInterval(
+    WS_RECONNECT_INTERVAL_MS);
+
+  // Temporarily rely on server heartbeat.
+  // Existing audio operations are blocking.
+
+  webSocket.disableHeartbeat();
+
+  wsConnected = false;
+  wsAuthenticated = false;
+  wsPingPending = false;
+  wsInitialized = true;
+
+  Serial.println(
+    "[WS] Initialization completed");
+
+  Serial.println(
+    "================================");
+}
+
+// ==========================================
+// 10. PROCESS WEBSOCKET
+// ==========================================
+
+void processWebSocket(
+  bool allowReconnect) {
+  if (!wsInitialized) {
+    return;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  // During microphone recording or I2S
+  // playback, avoid starting new connections.
+
+  if (!allowReconnect && !wsConnected) {
+    return;
+  }
+
+  webSocket.loop();
+
+  unsigned long now = millis();
+
+  if (
+    wsConnected && !wsAuthenticated && now - wsConnectedAt > 5000) {
+
+    Serial.println(
+      "[WS] Server ACK timeout");
+
+    webSocket.disconnect();
+
+    return;
+  }
+
+  if (!isWebSocketReady()) {
+    return;
+  }
+
+  // Application ping timeout.
+
+  if (
+    wsPingPending && now - wsPingStartedAt > WS_PING_TIMEOUT_MS) {
+
+    wsPingPending = false;
+
+    wsPingTimeouts++;
+
+    Serial.println(
+      "[WS] Application ping timeout");
+  }
+
+  // Application-level latency monitoring.
+
+  if (
+    !wsPingPending && now - wsLastPingAt >= WS_PING_INTERVAL_MS) {
+
+    sendWebSocketPing();
+  }
+}
+
+// ==========================================
 // 46. SETUP
 // ==========================================
 
 void setup() {
-
   Serial.begin(115200);
 
   delay(500);
@@ -3097,6 +3853,8 @@ void setup() {
 
   Serial.println(
     ESP.getFreeHeap());
+
+  initWebSocket();
 }
 
 // ==========================================
@@ -3104,7 +3862,6 @@ void setup() {
 // ==========================================
 
 void loop() {
-
   // ========================================
   // RECOVER WIFI
   // ========================================
@@ -3121,6 +3878,8 @@ void loop() {
       return;
     }
   }
+
+  processWebSocket();
 
   // ========================================
   // RECOVER MICROPHONE
