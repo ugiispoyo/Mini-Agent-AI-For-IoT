@@ -17,8 +17,6 @@ A local, voice-controlled desktop robot with an animated OLED face, automatic mi
 - [Testing and benchmarks](#testing-and-benchmarks)
 - [Troubleshooting](#troubleshooting)
 - [Security and storage](#security-and-storage)
-- [ESP32-S3 migration](#esp32-s3-migration)
-- [References](#references)
 
 ## Architecture
 
