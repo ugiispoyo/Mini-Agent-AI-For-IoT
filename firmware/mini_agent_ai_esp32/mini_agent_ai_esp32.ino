@@ -30,7 +30,7 @@
 // ============================================================
 // 3. AUDIO PROFILE AND SHARED RUNTIME STATE
 // ============================================================
-constexpr size_t CAPACITY = 32768, PREFILL = 6400, CHUNK = 640;
+constexpr size_t CAPACITY = 32768, PREFILL = 3200, CHUNK = 640;
 // PCM is mono signed 16-bit at 16 kHz; 640 bytes represent 20 ms of audio.
 constexpr uint32_t RATE = 16000;
 WebSocketsClient ws;
@@ -822,8 +822,8 @@ void micTask(void*) {
     }
     // Count consecutive quiet samples; reset the counter on voice activity.
     quiet = voice ? 0 : quiet + n;
-    // Finish after at least one second of capture and 800 ms of quiet, or at 15 seconds.
-    if ((frames >= RATE && quiet >= RATE * 8 / 10) || frames >= MAX_FRAMES) {
+    // Finish after at least one second of capture and 600 ms of quiet, or at 15 seconds.
+    if ((frames >= RATE && quiet >= RATE * 6 / 10) || frames >= MAX_FRAMES) {
       recording = false;
       conversation.store(2);
       face.amplitude(0);
@@ -837,7 +837,7 @@ void micTask(void*) {
       // Return to idle and apply the existing 700 ms post-conversation cooldown.
       conversation.store(0);
       prePos = preCount = votes = 0;
-      cooldown = millis() + 700;
+      cooldown = millis() + 250;
     }
   }
 }
